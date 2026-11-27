@@ -212,7 +212,7 @@ input[type="range"]{width:100%;accent-color:#764ba2;cursor:pointer;}
 <!-- 卧底模式全家桶 -->
 <div class="box undercover-box" id="ucBox" style="display:none; width:100%; max-width:850px;">
   <h2>🎭 卧底模式</h2>
-  <p class="uc-hint">指针指向 = 卧底 · 正对面 = 监管者</p>
+  <p class="uc-hint">指针指向 = 卧底 · 监管者从其余玩家里随机抽取</p>
   
   <div style="display:flex;flex-wrap:wrap;gap:20px;justify-content:center;margin-bottom:20px;">
     <!-- 卧底/监管转盘 -->
@@ -431,7 +431,6 @@ function drawWheel(svg,list,colors){
     const rt=am*180/Math.PI+90;
     const t=document.createElementNS(NS,"text");
     t.setAttribute("x",TX); t.setAttribute("y",TY); t.setAttribute("text-anchor","middle"); t.setAttribute("dominant-baseline","middle"); t.setAttribute("transform",`rotate(${rt},${TX},${TY})`);
-    // 根据项数动态调整字号
     let fontSize = 12;
     if(N > 15) fontSize = 11;
     if(N > 25) fontSize = 9;
@@ -594,7 +593,6 @@ function createWheel(cfg){
   });
 
   btn.addEventListener("click",()=>{
-    // 如果没有手动选择，自动默认第一个玩家，不再拦路
     if(!sel) {
       if(globalPlayers.length > 0) sel = globalPlayers[0];
       else return alert("请先添加玩家！");
@@ -664,6 +662,42 @@ function showUndercoverResult(undercover, hunter){
   const ucBox=document.getElementById("ucBox"), wrapEl=document.querySelector(".wrap");
   let spinning=false, curDeg=0;
 
+  // ===== 双权重系统：卧底和监管各自独立惩罚 =====
+  const UC_PENALTY_KEY = "p5_uc_undercover_penalty";
+  const HUNTER_PENALTY_KEY = "p5_uc_hunter_penalty";
+  let ucPenalty = {}, hunterPenalty = {};
+  try {
+    const s1 = localStorage.getItem(UC_PENALTY_KEY);
+    if (s1) { const o = JSON.parse(s1); if (o && typeof o === "object") ucPenalty = o; }
+    const s2 = localStorage.getItem(HUNTER_PENALTY_KEY);
+    if (s2) { const o = JSON.parse(s2); if (o && typeof o === "object") hunterPenalty = o; }
+  } catch(e) {}
+
+  function savePenalties(){
+    try{
+      localStorage.setItem(UC_PENALTY_KEY, JSON.stringify(ucPenalty));
+      localStorage.setItem(HUNTER_PENALTY_KEY, JSON.stringify(hunterPenalty));
+    }catch(e){}
+  }
+  function decay(map){
+    Object.keys(map).forEach(k=>{
+      map[k] = Math.max(0, (map[k]||0) - 0.34);
+      if (map[k] < 0.01) delete map[k];
+    });
+  }
+  // 从 list 里按权重抽一个（惩罚越高权重越低），返回 {index, name}
+  function weightedPick(list, penaltyMap){
+    const weights = list.map(p => 1 / (1 + (penaltyMap[p]||0) * 2.5));
+    const total = weights.reduce((a,b)=>a+b, 0);
+    let r = Math.random() * total;
+    for (let i=0;i<weights.length;i++){
+      r -= weights[i];
+      if (r <= 0) return { index:i, name:list[i] };
+    }
+    return { index:list.length-1, name:list[list.length-1] };
+  }
+  function penalize(map, name){ map[name] = (map[name]||0) + 1; savePenalties(); }
+
   drawWheel(ucW, ucPlayers, C);
 
   document.getElementById("modeToggle").addEventListener("click",()=>{
@@ -683,28 +717,45 @@ function showUndercoverResult(undercover, hunter){
     if(ucPlayers.length<3) return alert("至少需要 3 个玩家哦～");
     spinning=true; ucB.disabled=true;
 
-    ucPlayers=shuffle(ucPlayers); drawWheel(ucW, ucPlayers, C);
-    ucW.style.transform="rotate(0deg)"; curDeg=0;
+    // 衰减两套惩罚，保持长期公平
+    decay(ucPenalty);
+    decay(hunterPenalty);
 
-    const N=ucPlayers.length, PD=360/N, ri=Math.floor(Math.random()*N), turns=18+Math.floor(Math.random()*10);
-    const offset=(360-(ri*PD+PD/2))%360, finalDeg=turns*360+offset; curDeg=finalDeg;
+    // 洗牌，让转盘视觉顺序每次变化
+    ucPlayers=shuffle(ucPlayers);
+    drawWheel(ucW, ucPlayers, C);
+
+    const N=ucPlayers.length, PD=360/N;
+
+    // 1) 卧底：加权随机
+    const ucPick = weightedPick(ucPlayers, ucPenalty);
+    const ri = ucPick.index;
+    const undercover = ucPick.name;
+
+    // 2) 监管：从「非卧底」里独立加权随机（不再用正对面固定映射！）
+    const others = ucPlayers.filter(p => p !== undercover);
+    const hunterPick = weightedPick(others, hunterPenalty);
+    const hunter = hunterPick.name;
+
+    // 3) 转盘视觉：让指针指向卧底
+    const turns = 18 + Math.floor(Math.random()*10);
+    const offset=(360-(ri*PD+PD/2))%360;
+    const base = Math.ceil(curDeg/360)*360;
+    const finalDeg = base + turns*360 + offset;
+    curDeg = finalDeg;
 
     ucPt.classList.add("shaking"); scheduleTicks(5.5);
-    setTimeout(()=>{ ucW.style.transform=`rotate(${finalDeg}deg)`; }, 30);
+    void ucW.offsetWidth;
+    ucW.style.transform=`rotate(${finalDeg}deg)`;
 
     setTimeout(()=>{
       ucPt.classList.remove("shaking"); ucW.style.setProperty("--final-deg", finalDeg+"deg");
       ucW.classList.add("bounce"); setTimeout(()=>ucW.classList.remove("bounce"),460);
 
-      const undercover = ucPlayers[ri];
-      let oppositeIdx=ri, bestDiff=999;
-      for(let k=0;k<N;k++){
-        if(k===ri) continue;
-        let diff = Math.abs((k-ri)*PD); diff = Math.min(diff, 360-diff);
-        const d = Math.abs(diff-180);
-        if(d<bestDiff){ bestDiff=d; oppositeIdx=k; }
-      }
-      const hunter = ucPlayers[oppositeIdx];
+      // 记录本次结果，降低下次概率
+      penalize(ucPenalty, undercover);
+      penalize(hunterPenalty, hunter);
+
       showUndercoverResult(undercover, hunter);
 
       if(window.__startVote) window.__startVote(undercover, ucPlayers);
@@ -724,7 +775,7 @@ function showUndercoverResult(undercover, hunter){
   let spinning = false, curDeg = 0, targets = [], picked = [];
 
   function refreshTargetWheel(){ drawWheel(targetW, targets, C); targetW.style.transform="rotate(0deg)"; curDeg=0; }
-  
+
   window.resetTargetWheel = function(){ targets = []; picked = []; refreshTargetWheel(); };
   window.startTargetWheel = function(available) {
     targets = [...available]; picked = [];
@@ -735,13 +786,14 @@ function showUndercoverResult(undercover, hunter){
   targetB.addEventListener("click", ()=>{
     if(spinning) return;
     if(targets.length === 0) return alert("请先在左侧抽取卧底和监管者哦！\n(或者人数不足无法抽)");
-    
+
     spinning = true; targetB.disabled = true;
     const N = targets.length, PD = 360/N, ri = Math.floor(Math.random()*N), turns = 18+Math.floor(Math.random()*10);
     const offset=(360-(ri*PD+PD/2))%360, base = Math.ceil(curDeg/360)*360;
     const finalDeg = base + turns*360 + offset; curDeg = finalDeg;
 
     targetPt.classList.add("shaking"); scheduleTicks(5.5);
+    void targetW.offsetWidth;
     targetW.style.transform = `rotate(${finalDeg}deg)`;
 
     setTimeout(()=>{
@@ -752,9 +804,8 @@ function showUndercoverResult(undercover, hunter){
       picked.push(chosen);
       targets.splice(ri, 1); // 移除已抽中的
 
-      // 重新渲染记录
       targetR.innerHTML = picked.map((p, i) => `<div class="it"><strong>第 ${i+1} 抓</strong> →「${p}」</div>`).join("");
-      
+
       if (targets.length === 1) {
         picked.push(targets[0]);
         targetR.innerHTML += `<div class="it"><strong>第 ${picked.length} 抓</strong> →「${targets[0]}」 (默认)</div>`;
